@@ -5,7 +5,7 @@ import { generateDocx } from "@/lib/generateDocx";
 import { quotePremium, RATED_PRODUCTS, PLAN_RIDERS, benefitsFor } from "@/lib/premiumRates";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
-import { User, Wallet, Scale, Target, Shield, ClipboardList, CheckSquare, LayoutDashboard, FileText, Save, Eye, Download, ChevronLeft, ChevronRight, Share2, RefreshCw } from "lucide-react";
+import { User, Wallet, Scale, Target, Shield, ClipboardList, CheckSquare, LayoutDashboard, FileText, Save, Eye, Download, ChevronLeft, ChevronRight, Share2, RefreshCw, RotateCcw } from "lucide-react";
 
 const LOGO = logoAsset.url;
 
@@ -962,8 +962,200 @@ async function saveClient(c) {
       updated_at: new Date(c.updated || Date.now()).toISOString(),
     }, { onConflict: "id" });
   if (error) { console.error("save failed", error); return false; }
+  saveRevision(c);   // deliberately not awaited: the save is already done and safe
   return true;
 }
+// ---------- revision history ----------
+// Every save overwrites the client record in place, so without this there is nothing to go
+// back to. A copy of each save is posted here and the database decides what to keep: at most
+// one per client per fifteen minutes, everything from the last week, then one a day for
+// ninety days. Posting is best-effort — history is a safety net, and a net that fails must
+// never take the save down with it.
+const deviceLabel = () => {
+  if (typeof navigator === "undefined") return "";
+  const ua = navigator.userAgent || "";
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "iPad";
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/Android/.test(ua)) return "Android";
+  if (/Macintosh/.test(ua)) return "Mac";
+  if (/Windows/.test(ua)) return "Windows";
+  return "";
+};
+async function saveRevision(c, reason = null) {
+  try {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) return;
+    await supabase.from("client_revisions").insert({
+      client_id: c.id,
+      user_id: user.id,
+      data: c,
+      device: deviceLabel(),
+      reason,
+      // the time of the edit, not of the upload, so an edit made offline keeps its own date
+      saved_at: new Date(c.updated || Date.now()).toISOString(),
+    });
+  } catch (e) { console.warn("[history] revision not recorded:", e?.message || e); }
+}
+// The list is metadata only — the blobs are large and only one is ever opened.
+async function loadRevisions(clientId) {
+  const { data, error } = await supabase
+    .from("client_revisions")
+    .select("id,saved_at,device,reason")
+    .eq("client_id", clientId)
+    .order("saved_at", { ascending: false })
+    .limit(200);
+  if (error) throw error;
+  return data || [];
+}
+async function loadRevision(id) {
+  const { data, error } = await supabase
+    .from("client_revisions")
+    .select("data")
+    .eq("id", id)
+    .single();
+  if (error) throw error;
+  return migrate(data.data);
+}
+
+// What a stored version actually holds, in the terms that say whether it is the one you
+// want: counts of the things that take an evening to type, not a field-by-field diff.
+const revisionSummary = (c) => {
+  const named = (c.liabilities || []).filter(l => num(l.amount) > 0);
+  return [
+    ["Name", c.name || "—"],
+    ["Dependents", String((c.dependents || []).length)],
+    ["Current plans", String((c.existingPlans || []).length)],
+    ["Recommended plans", String((c.products || []).length)],
+    ["Investments held", String((c.existingInvestments || []).length)],
+    ["Liabilities", named.length ? named.length + " · " + kfmtBase(named.reduce((t, l) => t + num(l.amount), 0)) : "none"],
+    ["Basic income", num((c.income || {}).basic) ? kfmtBase(num(c.income.basic)) : "—"],
+    ["Other objectives", String((c.otherObjectives || []).length)],
+    ["Review snapshots", String((c.history || []).length)],
+  ];
+};
+
+const revisionWhen = (iso) => new Date(iso).toLocaleString("en-GB", {
+  weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+});
+
+// Past versions of one client, with a restore. Read-only until the moment you press
+// Restore, and that press itself files the current version first, so there is always a
+// way back from a restore that turns out to be the wrong one.
+const HistoryPanel = ({ client, shownName, onClose, onRestore }) => {
+  const [rows, setRows] = useState(null);
+  const [error, setError] = useState("");
+  const [openId, setOpenId] = useState(null);
+  const [openData, setOpenData] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let stop = false;
+    loadRevisions(client.id)
+      .then(r => { if (!stop) setRows(r); })
+      .catch(e => { if (!stop) setError(e?.message || String(e)); });
+    return () => { stop = true; };
+  }, [client.id]);
+
+  const open = async (id) => {
+    if (openId === id) { setOpenId(null); setOpenData(null); return; }
+    setOpenId(id); setOpenData(null);
+    try { setOpenData(await loadRevision(id)); }
+    catch (e) { toast.error("Could not open that version: " + (e?.message || e)); setOpenId(null); }
+  };
+
+  const restore = async () => {
+    if (!openData) return;
+    setBusy(true);
+    try {
+      await onRestore(openData);
+      onClose();
+    } finally { setBusy(false); }
+  };
+
+  const current = revisionSummary(client);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
+      <div className="bg-white rounded-2xl shadow-xl w-full max-w-3xl max-h-[85vh] flex flex-col" onClick={e => e.stopPropagation()}>
+        <div className="flex items-center justify-between px-6 py-4 border-b">
+          <div>
+            <h2 className="font-serif text-xl">Version history</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Past versions of {shownName} — one every 15 minutes of work,
+              kept in full for a week, then one a day for 90 days.
+            </p>
+          </div>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-700 text-sm px-2">Close</button>
+        </div>
+
+        <div className="overflow-y-auto px-6 py-4">
+          {error && <p className="text-sm text-rose-600">Could not load history: {error}</p>}
+          {!error && rows === null && <p className="text-sm text-slate-500">Loading…</p>}
+          {!error && rows !== null && rows.length === 0 && (
+            <p className="text-sm text-slate-500">
+              No earlier versions yet. History starts from the first save after this was switched on,
+              so there is nothing here for work done before then.
+            </p>
+          )}
+          {(rows || []).map(r => (
+            <div key={r.id} className="border rounded-xl mb-2 overflow-hidden">
+              <button onClick={() => open(r.id)} className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-slate-50">
+                <span className="text-sm">
+                  {revisionWhen(r.saved_at)}
+                  {r.device ? <span className="text-slate-400"> · {r.device}</span> : null}
+                  {r.reason === "restore" ? <span className="text-amber-600"> · kept before a restore</span> : null}
+                </span>
+                <span className="text-xs text-slate-400">{openId === r.id ? "Hide" : "View"}</span>
+              </button>
+              {openId === r.id && (
+                <div className="px-4 py-3 bg-slate-50 border-t">
+                  {!openData && <p className="text-sm text-slate-500">Opening…</p>}
+                  {openData && (
+                    <>
+                      <table className="w-full text-sm mb-3">
+                        <thead>
+                          <tr className="text-xs text-slate-500 text-left">
+                            <th className="font-normal py-1">&nbsp;</th>
+                            <th className="font-normal py-1">This version</th>
+                            <th className="font-normal py-1">Now</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {revisionSummary(openData).map(([label, was], i) => {
+                            const now = current[i][1];
+                            const differs = was !== now;
+                            return (
+                              <tr key={label} className={differs ? "bg-amber-50" : ""}>
+                                <td className="py-1 pr-3 text-slate-500">{label}</td>
+                                <td className="py-1 pr-3 font-medium">{was}</td>
+                                <td className={"py-1 " + (differs ? "text-slate-700" : "text-slate-400")}>{now}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                      <button
+                        onClick={restore}
+                        disabled={busy}
+                        className="bg-purple-900 hover:bg-purple-950 disabled:opacity-50 text-white text-sm font-semibold px-4 py-2 rounded-lg"
+                      >
+                        {busy ? "Restoring…" : "Restore this version"}
+                      </button>
+                      <span className="text-xs text-slate-500 ml-3">
+                        Replaces the whole record. The current version is filed first, so this can be undone.
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 async function deleteClientRow(id) {
   const { error } = await supabase.from("clients").delete().eq("id", id);
   if (error) { console.error("delete failed", error); throw error; }
@@ -5943,6 +6135,7 @@ export default function App() {
   const [view, setView] = useState("list"); // list | edit | report | review
   const [step, setStep] = useState(0);
   const [saveState, setSaveState] = useState("");
+  const [showHistory, setShowHistory] = useState(false);
   const [privacy, setPrivacy] = useState(true);
   const [clientQuery, setClientQuery] = useState("");
   const [sidebarExpanded, setSidebarExpanded] = useState(() => {
@@ -6126,6 +6319,22 @@ export default function App() {
     if (result === "queued") { setOnline(false); refreshPending(); }
     setSaveState(result === "saved" ? "saved" : result === "queued" ? "queued" : "error");
     setTimeout(() => setSaveState(""), 2000);
+  };
+
+  // Puts a stored version back. The copy being replaced is filed first and marked, so a
+  // restore is itself reversible — and because a restored record carries a fresh "updated"
+  // it wins the newest-wins merge on every other device rather than being quietly undone
+  // by a stale copy elsewhere.
+  const restoreRevision = async (old) => {
+    if (!client) return;
+    if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+    pendingSaveRef.current = null;
+    await saveRevision(client, "restore");
+    const restored = { ...old, id: client.id, updated: Date.now() };
+    setClients(prev => prev.map(c => (c.id === client.id ? restored : c)));
+    const result = await persistClient(restored);
+    if (result === "queued") { setOnline(false); refreshPending(); }
+    toast.success("Restored the version from " + revisionWhen(old.updated ? new Date(old.updated).toISOString() : new Date().toISOString()));
   };
 
   // Links are mutual: setting one side sets the other, and moving a link clears whoever
@@ -7408,6 +7617,13 @@ export default function App() {
           <div className="flex items-center gap-3">
             {saveState && <span className="text-xs text-purple-200">{saveState === "saving" ? "Saving…" : saveState === "saved" ? "Saved ✓" : "Save failed"}</span>}
             <button
+              onClick={() => setShowHistory(true)}
+              title="Earlier versions of this client"
+              className="flex items-center gap-1 text-xs text-purple-100 hover:text-white bg-white/10 hover:bg-white/20 rounded-md px-2 py-1"
+            >
+              <RotateCcw size={14} /> History
+            </button>
+            <button
               onClick={async () => {
                 const email = String(client.email || "").trim();
                 if (!email) { toast.error("Please add the client's email address to their profile before sharing the portal link."); return; }
@@ -7423,6 +7639,9 @@ export default function App() {
             <span className="font-serif text-base">{displayName(client.name, "New client")}</span>
           </div>
         </header>
+        {showHistory && client && (
+          <HistoryPanel client={client} shownName={displayName(client.name, "this client")} onClose={() => setShowHistory(false)} onRestore={restoreRevision} />
+        )}
         <main className="flex-1 overflow-auto" style={{ padding: 24, background: "#f8fafc" }}>
           <h2 className="text-xl font-serif text-[#3a1955] mb-4">{step + 1}. {STEPS[step].label}</h2>
         {/* live summary strip */}
