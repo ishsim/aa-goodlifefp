@@ -1461,6 +1461,52 @@ const commitmentFromSelection = (c) => {
   };
 };
 
+// An investment or endowment answers a goal, and which goal is the client's call rather
+// than the product's: the same unit trust can be a retirement pot, a school-fee fund, or
+// both at once. A plan therefore carries the objectives it is meant to serve, and the money
+// it commits is attributed to those rather than all landing on retirement by default.
+const RETIREMENT_PURPOSE = "retirement";
+const savingsObjectives = (c) => [
+  { id: RETIREMENT_PURPOSE, label: "Retirement" },
+  ...(c.otherObjectives || []).filter(o => o.name).map(o => ({ id: o.id, label: o.name })),
+];
+// A record saved before a plan could be purposed carries no list at all. Those behaved as
+// though every dollar funded retirement, so that is what they go on meaning — the default
+// is now visible and changeable rather than silently applied.
+const planObjectives = (p) => (Array.isArray(p.purposes) ? p.purposes : [RETIREMENT_PURPOSE]);
+// protection premiums buy cover, not a pot of money, so they are never attributed to a goal
+const fundsObjectives = (p) => purposeOf(p) !== "protection";
+// Splits each plan's net premium across the objectives it serves — evenly unless shares are
+// set — and reports what lands on each. Money assigned to nothing, or to an objective since
+// deleted, is returned separately: it must never quietly vanish from the total.
+const objectiveFunding = (c) => {
+  const valid = new Set(savingsObjectives(c).map(o => o.id));
+  const byId = {}; let unassigned = 0;
+  takenPlans(c).filter(fundsObjectives).forEach(p => {
+    const net = toBase(planCurrency(p), num(p.monthly)) - replacedMonthly(c, p);
+    if (!net) return;
+    const ids = planObjectives(p).filter(id => valid.has(id));
+    if (!ids.length) { unassigned += net; return; }
+    // Shares are percentages. None set means an even split; some set means the ones left
+    // blank share whatever is left of 100 between them, which is what "70" against two
+    // objectives plainly intends — reading the blank as zero would quietly hand the plan's
+    // whole premium to the one objective that happened to be filled in.
+    const shares = p.purposeSplit || {};
+    const named = ids.filter(id => num(shares[id]) > 0);
+    const rest = ids.length > named.length
+      ? Math.max(0, 100 - named.reduce((a, id) => a + num(shares[id]), 0)) / (ids.length - named.length)
+      : 0;
+    const weights = ids.map(id => (num(shares[id]) > 0 ? num(shares[id]) : rest));
+    const total = weights.reduce((a, b) => a + b, 0);
+    ids.forEach((id, i) => {
+      // shares are a percentage split; with none set the premium divides evenly
+      const part = total > 0 ? net * weights[i] / total : net / ids.length;
+      byId[id] = (byId[id] || 0) + part;
+    });
+  });
+  return { byId, unassigned, total: Object.values(byId).reduce((a, b) => a + b, 0) + unassigned };
+};
+
 // ---------- goal planning ----------
 // The yearly saving that reaches a target: an ordinary annuity, paid at each year end —
 // the convention behind "$30,000 in 20 years at 5% needs $907.28 a year". Money already set
@@ -4716,10 +4762,24 @@ function SelectionCashFlow({ client, d, update }) {
   // savings and retirement premiums both answer a future need rather than a risk
   const savingsNew = (commitment.rows.find(r => r.key === "savings")?.net || 0)
     + (commitment.rows.find(r => r.key === "retirement")?.net || 0);
-  const goalRows = (client.otherObjectives || []).filter(o => num(o.target) > 0 && num(o.years) > 0).map(o => ({
-    name: o.name || "Goal", target: num(o.target), years: num(o.years),
-    need: vehicleSaving(o, goalVehicles(o)[0]),
-  }));
+  // which objectives the money can be pointed at, and where the ticked plans actually put it
+  const objectives = savingsObjectives(client);
+  const funding = objectiveFunding(client);
+  const goalById = Object.fromEntries((client.otherObjectives || []).map(o => [o.id, o]));
+  const objectiveRows = objectives.map(o => {
+    const put = funding.byId[o.id] || 0;
+    if (o.id === RETIREMENT_PURPOSE) {
+      return { ...o, put, need: 0,
+        detail: d.rtShortfall > 0
+          ? "short " + money(d.rtShortfall, 0) + " at age " + (num(client.retirementAge) || "retirement")
+          : "on track" };
+    }
+    const g = goalById[o.id] || {};
+    const ready = num(g.target) > 0 && num(g.years) > 0;
+    const need = ready ? vehicleSaving(g, goalVehicles(g)[0]) : 0;
+    return { ...o, put, need,
+      detail: ready ? money(num(g.target), 0) + " in " + num(g.years) + " years" : "no target set" };
+  }).filter(r => r.put > 0 || r.need > 0 || r.id === RETIREMENT_PURPOSE);
 
   // every figure in this step is a yearly one with its monthly equivalent beneath, since
   // the commitment being agreed to is an annual one
@@ -4779,6 +4839,46 @@ function SelectionCashFlow({ client, d, update }) {
                           {replaced > 0 && <span className="text-xs text-green-700">−{money(replaced, 2)}/mo comes off</span>}
                         </div>
                       )}
+                      {p.taken && fundsObjectives(p) && (() => {
+                        const chosen = planObjectives(p).filter(id => objectives.some(o => o.id === id));
+                        const toggle = (id) => setPlan(p.id, {
+                          purposes: chosen.includes(id) ? chosen.filter(x => x !== id) : [...chosen, id],
+                        });
+                        return (
+                          <div className="mt-1.5 pl-6">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs text-slate-500 shrink-0">Goes toward</span>
+                              {objectives.map(o => (
+                                <label key={o.id} className="flex items-center gap-1 text-xs text-slate-600 cursor-pointer">
+                                  <input type="checkbox" className="w-3.5 h-3.5 accent-purple-700"
+                                    checked={chosen.includes(o.id)} onChange={() => toggle(o.id)} />
+                                  {o.label}
+                                </label>
+                              ))}
+                            </div>
+                            {chosen.length === 0 && (
+                              <div className="text-xs text-amber-700 mt-1">
+                                Not assigned to an objective — this premium shows as unassigned below.
+                              </div>
+                            )}
+                            {chosen.length > 1 && (
+                              <div className="flex items-center gap-2 flex-wrap mt-1">
+                                <span className="text-xs text-slate-400 shrink-0">Split %</span>
+                                {chosen.map(id => (
+                                  <span key={id} className="flex items-center gap-1 text-xs text-slate-500">
+                                    {objectives.find(o => o.id === id)?.label}
+                                    <input type="text" inputMode="decimal" className="w-12 text-xs rounded border border-slate-300 px-1 py-0.5 text-right"
+                                      value={(p.purposeSplit || {})[id] || ""}
+                                      placeholder={fmt(100 / chosen.length, 0)}
+                                      onChange={e => setPlan(p.id, { purposeSplit: { ...(p.purposeSplit || {}), [id]: e.target.value } })} />
+                                  </span>
+                                ))}
+                                <span className="text-[11px] text-slate-400">leave blank to split evenly</span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })}
@@ -4905,29 +5005,47 @@ function SelectionCashFlow({ client, d, update }) {
             </tbody>
           </table>
         )}
-        {(d.rtShortfall > 0 || goalRows.length > 0) && (
+        {(objectiveRows.length > 0 || funding.unassigned > 0) && (
           <div className="mt-4">
             <div className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">Money being put aside</div>
             <table className="w-full text-sm border border-slate-200 rounded-lg overflow-hidden">
+              <thead><tr>
+                {["Objective", "Needs / yr", "These plans put in / yr", "Still to find / yr"].map(h => (
+                  <th key={h} className="text-left text-[11px] font-semibold uppercase tracking-wide text-slate-500 py-1 px-2 bg-slate-50 border-b border-slate-200">{h}</th>
+                ))}
+              </tr></thead>
               <tbody>
-                {d.rtShortfall > 0 && (
+                {objectiveRows.map(r => {
+                  const short = r.need > 0 ? Math.max(0, r.need - r.put * 12) : 0;
+                  return (
+                    <tr key={r.id}>
+                      <td className="py-1.5 px-2 border-b border-slate-100">
+                        {r.label} <span className="text-xs text-slate-500">— {r.detail}</span>
+                      </td>
+                      <td className="py-1.5 px-2 border-b border-slate-100 tabular-nums text-slate-500">{r.need > 0 ? money(r.need, 0) : "—"}</td>
+                      <td className="py-1.5 px-2 border-b border-slate-100 tabular-nums font-bold text-purple-900">{r.put > 0 ? money(r.put * 12, 2) : "—"}</td>
+                      <td className={"py-1.5 px-2 border-b border-slate-100 tabular-nums " + (short > 0 ? "text-red-700" : "text-green-700")}>
+                        {r.need > 0 ? (short > 0 ? money(short, 0) : "nothing") : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {funding.unassigned > 0 && (
                   <tr>
-                    <td className="py-1.5 px-2 border-b border-slate-100">Retirement — short {money(d.rtShortfall, 0)} at age {num(client.retirementAge) || "retirement"}</td>
-                    <td className="py-1.5 px-2 border-b border-slate-100 tabular-nums font-bold text-purple-900 text-right">{money(savingsNew * 12, 2)} / yr</td>
+                    <td className="py-1.5 px-2 border-b border-slate-100 text-amber-700">
+                      Not assigned to an objective <span className="text-xs">— tick what each plan is for, above</span>
+                    </td>
+                    <td className="py-1.5 px-2 border-b border-slate-100">—</td>
+                    <td className="py-1.5 px-2 border-b border-slate-100 tabular-nums font-bold text-amber-700">{money(funding.unassigned * 12, 2)}</td>
+                    <td className="py-1.5 px-2 border-b border-slate-100">—</td>
                   </tr>
                 )}
-                {goalRows.map((g, gi) => (
-                  <tr key={gi}>
-                    <td className="py-1.5 px-2 border-b border-slate-100">{g.name} — {money(g.target, 0)} in {g.years} years, needs {money(g.need, 0)} / yr</td>
-                    <td className="py-1.5 px-2 border-b border-slate-100 tabular-nums text-slate-500 text-right">{money(g.need / 12, 2)} / month</td>
-                  </tr>
-                ))}
               </tbody>
             </table>
             <p className="text-xs text-slate-400 mt-2">
-              The ticked savings and retirement plans put <b>{money(savingsNew * 12, 2)}</b> a year aside. Whether that is
-              enough for the retirement shortfall depends on the projections in those plans, so it is shown as the amount
-              committed rather than as a gap closed.
+              A savings or investment plan is credited to the objectives ticked against it, so the same plan can serve
+              retirement, a child's education, or both. What it buys those objectives depends on the projections in the
+              plan itself, so this shows the money committed rather than a gap closed.
             </p>
           </div>
         )}
