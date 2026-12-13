@@ -24,6 +24,7 @@ export type Database = {
           message: string
           read_at: string | null
         }
+        ComputedFields: never
         Insert: {
           advisor_user_id: string
           client_id: string
@@ -47,21 +48,22 @@ export type Database = {
       clients: {
         Row: {
           client_email: string | null
-          data: Json
+          data: NonNullable<Json>
           id: string
           updated_at: string
           user_id: string | null
         }
+        ComputedFields: never
         Insert: {
           client_email?: string | null
-          data: Json
+          data: NonNullable<Json>
           id: string
           updated_at?: string
           user_id?: string | null
         }
         Update: {
           client_email?: string | null
-          data?: Json
+          data?: NonNullable<Json>
           id?: string
           updated_at?: string
           user_id?: string | null
