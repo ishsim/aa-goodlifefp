@@ -1,4 +1,4 @@
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, type ErrorComponentProps } from '@tanstack/react-router'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useServerFn } from '@tanstack/react-start'
 import { supabase } from '@/integrations/supabase/client'
@@ -13,11 +13,11 @@ export const Route = createFileRoute('/portal/$clientId')({
     { name: 'robots', content: 'noindex' },
   ] }),
   component: PortalPage,
-  errorComponent: ({ error }: { error: Error }) => (
+  errorComponent: ({ error }: ErrorComponentProps) => (
     <div className="min-h-screen flex items-center justify-center p-6 bg-slate-50">
       <div className="max-w-md text-center">
         <h1 className="text-lg font-semibold text-[#3a1955]">Something went wrong</h1>
-        <p className="text-sm text-slate-600 mt-2">{error.message}</p>
+        <p className="text-sm text-slate-600 mt-2">{error instanceof Error ? error.message : String(error)}</p>
       </div>
     </div>
   ),
