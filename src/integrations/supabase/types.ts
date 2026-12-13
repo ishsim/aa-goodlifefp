@@ -45,6 +45,37 @@ export type Database = {
         }
         Relationships: []
       }
+      client_revisions: {
+        Row: {
+          client_id: string
+          data: NonNullable<Json>
+          device: string | null
+          id: number
+          reason: string | null
+          saved_at: string
+          user_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          client_id: string
+          data: NonNullable<Json>
+          device?: string | null
+          id?: number
+          reason?: string | null
+          saved_at?: string
+          user_id: string
+        }
+        Update: {
+          client_id?: string
+          data?: NonNullable<Json>
+          device?: string | null
+          id?: number
+          reason?: string | null
+          saved_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       clients: {
         Row: {
           client_email: string | null
